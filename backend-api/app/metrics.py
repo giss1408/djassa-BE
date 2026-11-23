@@ -38,18 +38,24 @@ def metrics_endpoint():
 
 # Sign-in. A spike in otp_request/sent with no matching otp_verify/ok is SMS
 # pumping: someone spending our SMS budget on numbers they never verify.
-AUTH_EVENTS = Counter('hossouko_auth_events_total', 'Sign-in events', ['event', 'result'])
+AUTH_EVENTS = Counter('fidelia_auth_events_total', 'Sign-in events', ['event', 'result'])
+# Each provider tried for a sign-in code (OTP_SENDER=orange,africastalking):
+# Orange failing while the next provider covers costs more per code.
+OTP_SMS = Counter('fidelia_otp_sms_total', 'SMS provider attempts for sign-in codes', ['provider', 'result'])
+# Orange's delivery receipts (app/api/orange_sms.py), by the recipient's
+# network: a network that stops receiving codes shows here.
+OTP_SMS_DELIVERY = Counter('fidelia_otp_sms_delivery_total', 'Orange SMS delivery receipts', ['network', 'status'])
 
 # Errors reported by the apps themselves (POST /api/client-events). Labels are
 # bounded: app and kind are enums, versions are validated before use.
 CLIENT_EVENTS = Counter(
-    'hossouko_client_events_total', 'Errors reported by Hossouko apps', ['app', 'platform', 'kind', 'app_version']
+    'fidelia_client_events_total', 'Errors reported by Fidelia apps', ['app', 'platform', 'kind', 'app_version']
 )
 
 # App usage (POST /api/usage-events). `name` is an allow-listed enum, so the
 # label stays bounded; screens and content ids live in the table, not here.
-USAGE_EVENTS = Counter('hossouko_usage_events_total', 'Usage events reported by Hossouko apps', ['app', 'name'])
+USAGE_EVENTS = Counter('fidelia_usage_events_total', 'Usage events reported by Fidelia apps', ['app', 'name'])
 
 # First launches, i.e. installs (a reinstall counts again: the install id is
 # kept in the app's own storage).
-APP_INSTALLS = Counter('hossouko_app_installs_total', 'First launches of Hossouko apps', ['app'])
+APP_INSTALLS = Counter('fidelia_app_installs_total', 'First launches of Fidelia apps', ['app'])

@@ -5,10 +5,10 @@ Two doors to the same room:
 * **A field agent or admin enrols the merchant** in one call:
       POST /api/admin/venues
   creates the shop, makes the merchant's phone its login, and issues the
-  Hossouko QR code when a wallet is given. The shop records who enrolled it;
+  Fidelia QR code when a wallet is given. The shop records who enrolled it;
   an agent sees their own shops at
       GET  /api/agent/venues
-* **The merchant asks to join** from the Hossouko Pro sign-in screen:
+* **The merchant asks to join** from the Fidelia Pro sign-in screen:
       POST /api/partner-requests/code   code to their phone
       POST /api/partner-requests        what the shop is
   and an admin reviews it, confirming APPROVAL_CHECKS before approving:
@@ -17,14 +17,14 @@ Two doors to the same room:
       POST /api/admin/partner-requests/{id}/reject
   The merchant is told by SMS either way, and signs in with the same number.
 
-Wave comes after, from Hossouko Pro itself (`app/api/wave.py`): the merchant's
+Wave comes after, from Fidelia Pro itself (`app/api/wave.py`): the merchant's
 own account, points only by default.
 """
 
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,9 +34,11 @@ from ..core import otp, security
 from ..core.phone import mask_phone
 from ..db import get_db
 from ..rate_limiter import limiter
+from ..services import admin_alerts
 from ..services.otp_sender import OtpDeliveryFailed, get_sender
 from .auth import check_code, dev_code, link_merchant, phone_or_422, send_code, utcnow
 from .customer import CATEGORIES, new_pay_code, qr_payload
+from .pilot import forget_owner
 from .customer import _venue_out as _public_venue_out
 from ..schemas.customer import VenueOut as PublicVenueOut
 
@@ -70,10 +72,10 @@ class VenueIn(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     points_per_100: int = Field(default=1, ge=0, le=20)
     # The merchant's own wallet that customers pay into. Without it the shop
-    # is listed and runs loyalty, but has no Hossouko payment QR.
+    # is listed and runs loyalty, but has no Fidelia payment QR.
     payout_provider: WalletProvider | None = None
     payout_account: str | None = Field(default=None, max_length=32)
-    # The merchant's login for Hossouko Pro. Usually also the wallet number.
+    # The merchant's login for Fidelia Pro. Usually also the wallet number.
     merchant_phone: str | None = Field(default=None, max_length=32)
     country_code: str = Field(default="CI", min_length=2, max_length=2)
 
@@ -110,7 +112,7 @@ async def create_venue(db: AsyncSession, payload: VenueIn, now: datetime, enroll
         specialties=payload.specialties, description=payload.description,
         points_per_100=payload.points_per_100, payout_provider=payload.payout_provider,
         payout_account=wallet, is_sample=False,
-        # The Hossouko QR only makes sense when there is a wallet to pay into.
+        # The Fidelia QR only makes sense when there is a wallet to pay into.
         pay_code=new_pay_code() if wallet else None,
         enrolled_by=enrolled_by,
     )
@@ -129,10 +131,13 @@ async def admin_create_venue(
     shop enrolled in person without its merchant would wait for an admin."""
     if user["role"] == "agent" and not payload.merchant_phone:
         raise HTTPException(status_code=422, detail="Indiquez le numero du gerant")
+    if user["role"] == "agent" and (payload.payout_provider or payload.payout_account):
+        # Where customers' money is paid out is entered by the merchant in Fidelia Pro, never by the agent who enrols the shop.
+        raise HTTPException(status_code=422, detail="wallet_set_by_merchant")
     venue = await create_venue(db, payload, utcnow(), enrolled_by=user["username"])
     await db.commit()
     if venue.owner_username and venue.owner_username.startswith("tel:"):
-        await _notify(venue.owner_username[4:], f"Hossouko Pro : {venue.name} est inscrit. Connectez-vous a Hossouko Pro avec ce numero.")
+        await _notify(venue.owner_username[4:], f"Fidelia Pro : {venue.name} est inscrit. Connectez-vous a Fidelia Pro avec ce numero.")
     return _venue_out(venue)
 
 
@@ -213,7 +218,9 @@ async def partner_code(request: Request, payload: PartnerCodeIn, db: AsyncSessio
 
 @router.post("/partner-requests", status_code=202)
 @limiter.limit("5/minute;20/hour")
-async def file_partner_request(request: Request, payload: PartnerRequestIn, db: AsyncSession = Depends(get_db)):
+async def file_partner_request(
+    request: Request, payload: PartnerRequestIn, background: BackgroundTasks, db: AsyncSession = Depends(get_db)
+):
     e164 = phone_or_422(payload.phone, payload.country_code)
     now = utcnow()
     await check_code(db, e164, payload.code, "partner", now)
@@ -221,7 +228,7 @@ async def file_partner_request(request: Request, payload: PartnerRequestIn, db: 
     account = (await db.execute(select(models.User).where(models.User.phone_e164 == e164))).scalar_one_or_none()
     if account is not None and "merchant" in account.role_set():
         await db.commit()
-        raise HTTPException(status_code=409, detail="Ce numero est deja commercant Hossouko : connectez-vous.")
+        raise HTTPException(status_code=409, detail="Ce numero est deja commercant Fidelia : connectez-vous.")
     pending = (
         await db.execute(
             select(models.PartnerRequest.id).where(
@@ -245,9 +252,16 @@ async def file_partner_request(request: Request, payload: PartnerRequestIn, db: 
         )
     )
     await db.commit()
+    background.add_task(
+        admin_alerts.send,
+        "Nouvelle demande commerçant",
+        f"{payload.shop_name.strip()} ({payload.category}, {payload.commune.strip()}) : à appeler",
+        priority=4,
+        tags=["shopping_cart"],
+    )
     return {
         "status": "pending",
-        "message": "Demande recue. Un agent Hossouko vous appelle pour finaliser votre inscription.",
+        "message": "Demande recue. Un agent Fidelia vous appelle pour finaliser votre inscription.",
     }
 
 
@@ -326,7 +340,7 @@ async def approve_partner_request(
     r.status, r.venue_id, r.decided_at, r.decided_by, r.decision_note = "approved", venue.id, now, admin["username"], payload.note
     r.review_checks = ",".join(k for k in APPROVAL_CHECKS if k in required)
     await db.commit()
-    await _notify(r.phone_e164, f"Hossouko Pro : {venue.name} est inscrit. Connectez-vous a Hossouko Pro avec ce numero.")
+    await _notify(r.phone_e164, f"Fidelia Pro : {venue.name} est inscrit. Connectez-vous a Fidelia Pro avec ce numero.")
     return _venue_out(venue)
 
 
@@ -337,7 +351,7 @@ async def reject_partner_request(
     r = await _pending(db, request_id)
     r.status, r.decided_at, r.decided_by, r.decision_note = "rejected", utcnow(), admin["username"], payload.note
     await db.commit()
-    await _notify(r.phone_e164, "Hossouko Pro : votre demande d'inscription n'a pas pu etre acceptee pour l'instant. Contactez Hossouko.")
+    await _notify(r.phone_e164, "Fidelia Pro : votre demande d'inscription n'a pas pu etre acceptee pour l'instant. Contactez Fidelia.")
     return _request_out(r)
 
 
@@ -453,7 +467,10 @@ async def admin_update_venue(
     elif venue.pay_code is None:
         venue.pay_code = new_pay_code()
     if payload.merchant_phone:
+        previous = venue.owner_username
         await link_merchant(db, phone_or_422(payload.merchant_phone, payload.country_code), venue, utcnow())
+        if previous and previous != venue.owner_username:
+            await forget_owner(db, venue.id)
     await db.commit()
     await db.refresh(venue)
     return await _detail(db, venue)

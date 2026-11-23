@@ -14,7 +14,7 @@ microfinance partner and it touches other people's transaction data:
 Before this, `create_consent` recorded the *caller* as the consenting party and
 the export checked only that the caller had consented for the requested merchant
 id, so any account could self-grant and download any merchant's customer-level
-history (docs/optimization_claude_hossouko.md, finding 3).
+history (docs/optimization_claude_fidelia.md, finding 3).
 """
 
 import csv
@@ -29,7 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
-from ..core.security import get_current_user, require_role
+from ..core.security import get_current_user, require_role, step_up
 from ..db import get_db
 from ..schemas import ConsentIn, ConsentOut
 from ..services import revenue as revenue_service
@@ -90,7 +90,7 @@ async def _events_in_window(db: AsyncSession, venue_id: int, days: int):
     Reads `sale_events`, which is the merged stream: before it existed the
     revenue export read the *declared* table, so what a lender received was a
     list of numbers a merchant had typed
-    (docs/optimization_claude_hossouko.md, finding 2). Now every row carries its
+    (docs/optimization_claude_fidelia.md, finding 2). Now every row carries its
     evidence class and the export says which is which.
     """
     now = utcnow()
@@ -110,7 +110,7 @@ async def _events_in_window(db: AsyncSession, venue_id: int, days: int):
     return events, since, now
 
 
-@router.get("/export/merchant/revenue.csv")
+@router.get("/export/merchant/revenue.csv", dependencies=[Depends(step_up)])
 async def export_revenue_summary(
     days: int = Query(90, ge=1, le=365),
     db: AsyncSession = Depends(get_db),
@@ -205,7 +205,7 @@ async def export_revenue_summary(
     )
 
 
-@router.get("/export/merchant/customers.csv")
+@router.get("/export/merchant/customers.csv", dependencies=[Depends(step_up)])
 async def export_customer_rows(
     days: int = Query(90, ge=1, le=365),
     db: AsyncSession = Depends(get_db),

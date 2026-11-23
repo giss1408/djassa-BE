@@ -233,7 +233,7 @@ class Venue(Base):
 
     `payout_provider`/`payout_account` are the merchant's OWN mobile-money
     wallet. A customer payment goes straight there through the licensed
-    aggregator; Hossouko never holds the money (docs/business/CONCEPT.md § 6).
+    aggregator; Fidelia never holds the money (docs/business/CONCEPT.md § 6).
     """
 
     __tablename__ = "venues"
@@ -263,6 +263,9 @@ class Venue(Base):
     enrolled_by = Column(String(128), nullable=True, index=True)
     payout_provider = Column(String(16), nullable=True)
     payout_account = Column(String(32), nullable=True)
+    # When the CURRENT wallet became active through the wallet-change process (app/services/wallet_change.py): the first-week payout
+    # cap runs from here. NULL = wallet set before that process existed (or by an admin at enrolment): no cap.
+    wallet_active_since = Column(DateTime, nullable=True)
     # Printed in the venue's payment QR code (see app/api/customer.py). Random
     # and unguessable, so a QR cannot be forged by counting up ids; rotating it
     # voids a stolen or tampered sticker.
@@ -309,6 +312,12 @@ class Deal(Base):
     is_featured = Column(Boolean, nullable=False, default=False, index=True)
     active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime, nullable=False)
+    # The push alert announcing the deal (app/services/push.py): when it went
+    # out, and what happened -- sent | skipped_recent | skipped_future |
+    # skipped_sample | failed. Null until the attempt. At most one alert per
+    # venue per day, so `skipped_recent` is the anti-spam rule doing its job.
+    notified_at = Column(DateTime, nullable=True)
+    notify_status = Column(String(16), nullable=True)
 
     venue = relationship("Venue", back_populates="deals")
     placements = relationship("DealPlacement", back_populates="deal")
@@ -346,6 +355,34 @@ class DealPlacement(Base):
 
     deal = relationship("Deal", back_populates="placements")
     venue = relationship("Venue")
+
+
+class DealUse(Base):
+    """A customer came to the counter with a deal seen in the customer app.
+
+    The merchant taps the deal and answers one question: is this a new
+    customer? That count is what proves the app's value to the merchant
+    ("new customers brought by Fidelia", docs/business/CONCEPT.md § 12).
+
+    Deliberately holds no customer: no phone, no account. It is the merchant's
+    own declaration about their counter, so it needs no consent and leaves
+    nothing to erase when a customer deletes their account.
+    """
+
+    __tablename__ = "deal_uses"
+    __table_args__ = (Index("ix_deal_uses_venue_created_at", "venue_id", "created_at"),)
+    id = Column(Integer, primary_key=True, index=True)
+    deal_id = Column(Integer, ForeignKey("deals.id"), nullable=False, index=True)
+    venue_id = Column(Integer, ForeignKey("venues.id"), nullable=False, index=True)
+    # Declared by the merchant: first visit to this shop, or a known face.
+    new_customer = Column(Boolean, nullable=False)
+    # The merchant app's key for this tap, so a retry after a dropped
+    # connection records one use, not two. Namespaced by venue in the index.
+    idempotency_key = Column(String(160), nullable=False, unique=True, index=True)
+    recorded_by = Column(String(128), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+
+    deal = relationship("Deal")
 
 
 class PharmacyDuty(Base):
@@ -395,16 +432,16 @@ class CustomerPayment(Base):
 
 
 class WaveAccount(Base):
-    """A merchant's own Wave Business account, connected to Hossouko (option B).
+    """A merchant's own Wave Business account, connected to Fidelia (option B).
 
     Two levels, the merchant's choice:
 
     * **Points only** (the default): a webhook in the merchant's Wave Business
-      portal tells Hossouko about every payment to their ordinary Wave QR, and
-      the payer earns points. Hossouko stores only the webhook signing secret,
+      portal tells Fidelia about every payment to their ordinary Wave QR, and
+      the payer earns points. Fidelia stores only the webhook signing secret,
       which can verify messages but cannot create or move any payment.
     * **In-app payment** (optional): the merchant also gives an API key with
-      Checkout access, so customers can pay the shop from the Hossouko app.
+      Checkout access, so customers can pay the shop from the Fidelia app.
 
     Secrets are stored sealed (app/core/secretbox.py). `webhook_token` is the
     random part of the webhook URL given to Wave, and identifies the venue
@@ -486,14 +523,14 @@ class MerchantSubscription(Base):
     One live subscription per venue. The plan gates *paid* features only --
     recording a sale and issuing points are never behind it, because the share
     of real transactions recorded is the metric every other feature and the
-    whole financing case depend on (docs/hossouko-product-concept-v2.md).
+    whole financing case depend on (docs/fidelia-product-concept-v2.md).
     """
 
     __tablename__ = "merchant_subscriptions"
     __table_args__ = (Index("ix_merchant_subscriptions_venue_status", "venue_id", "status"),)
     id = Column(Integer, primary_key=True, index=True)
     venue_id = Column(Integer, ForeignKey("venues.id"), nullable=False, index=True)
-    plan = Column(String(16), nullable=False, default="starter")  # starter | growth | network
+    plan = Column(String(16), nullable=False, default="starter")  # starter | pilot | growth | network
     # trialing -> active <-> past_due -> cancelled. A venue with no row at all is
     # treated as starter: the pilot signs merchants up before it bills them.
     status = Column(String(16), nullable=False, default="trialing", index=True)
@@ -578,7 +615,7 @@ class SaleEvent(Base):
     `CustomerPayment` (confirmed by the aggregator, linked to a venue and to
     points). The credit export read the *unverified* one, so what a lender would
     have received was a list of numbers a merchant typed
-    (docs/optimization_claude_hossouko.md, finding 2).
+    (docs/optimization_claude_fidelia.md, finding 2).
 
     One stream, one `source` field. A merchant's cash business is real and must
     be recordable, so `cash_declared` is a first-class row -- but it is never
@@ -766,6 +803,20 @@ class UsageEvent(Base):
     received_at = Column(DateTime, nullable=False)
 
 
+class AuthEraseOutbox(Base):
+    """A person fidelia erased whose identity in the auth service could not be erased yet (auth unreachable). The number is kept ONLY until
+    auth answers (sealed at rest, blanked at once when done) and for at most AUTH_ERASE_MAX_DAYS: it is the only way to find her there."""
+
+    __tablename__ = "auth_erase_outbox"
+    id = Column(Integer, primary_key=True, index=True)
+    phone_sealed = Column(Text, nullable=False, default="")  # core.secretbox.seal(e164); "" once done or given up
+    created_at = Column(DateTime, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    next_attempt_at = Column(DateTime, nullable=False, index=True)
+    status = Column(String(12), nullable=False, default="pending")  # pending | done | gave_up
+    finished_at = Column(DateTime, nullable=True)
+
+
 class AccountNumberChange(Base):
     """Every time an account moved to another phone number, and how.
 
@@ -777,7 +828,7 @@ class AccountNumberChange(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     old_phone_e164 = Column(String(16), nullable=False, index=True)
     new_phone_e164 = Column(String(16), nullable=False, index=True)
-    method = Column(String(16), nullable=False)  # "self_service" | "recovery"
+    method = Column(String(16), nullable=False)  # "self_service" | "recovery" | "auth"
     recovery_request_id = Column(Integer, ForeignKey("recovery_requests.id"), nullable=True)
     created_at = Column(DateTime, nullable=False)
 
@@ -802,8 +853,30 @@ class RecoveryRequest(Base):
     created_at = Column(DateTime, nullable=False)
 
 
+class AccountDeletionRequest(Base):
+    """A merchant, cashier or field agent asking for their account to go.
+
+    Customers delete their own account at once (services/account_delete.py).
+    Staff ask instead: the shop's records and its team are the shop's, so an
+    admin closes or hands over the shop first, then deletes the account. The
+    request names the number, not a key, so it outlives the account.
+    """
+
+    __tablename__ = "account_deletion_requests"
+    id = Column(Integer, primary_key=True, index=True)
+    phone_e164 = Column(String(16), nullable=False, index=True)
+    role = Column(String(16), nullable=False)
+    venue_id = Column(Integer, ForeignKey("venues.id"), nullable=True)
+    reason = Column(String(500), nullable=True)
+    status = Column(String(16), nullable=False, default="pending", index=True)  # pending | done | rejected
+    decision_note = Column(String(500), nullable=True)
+    decided_by = Column(String(128), nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+
+
 class PartnerRequest(Base):
-    """A merchant asking to join, from the Hossouko Pro sign-in screen.
+    """A merchant asking to join, from the Fidelia Pro sign-in screen.
 
     The phone is proven by SMS code when the request is filed, and becomes the
     merchant's login once an admin approves and the shop is created.
@@ -834,7 +907,7 @@ class PartnerRequest(Base):
 
 
 class VenueStaff(Base):
-    """A cashier: someone the owner lets work the shop from Hossouko Pro.
+    """A cashier: someone the owner lets work the shop from Fidelia Pro.
 
     A cashier records sales, requests payments and serves points, but never
     reaches Wave, payouts, deals, photos, location, statements or staff. A
@@ -885,7 +958,7 @@ class VenueMedia(Base):
 
 
 class LoyaltyConsent(Base):
-    """A customer's agreement that Hossouko keeps their number to count points.
+    """A customer's agreement that Fidelia keeps their number to count points.
 
     Law 2013-450 (art. 14) makes consent the basis for processing, so no
     payment or sale is tied to a phone number without one of these rows
@@ -910,7 +983,7 @@ class LayawayPlan(Base):
 
     Layaway, not credit: the customer pays *before* taking the good, and nobody
     lends anything. The money goes straight to the merchant (cash, or their own
-    wallet); Hossouko only keeps the record both sides can point to. That is why
+    wallet); Fidelia only keeps the record both sides can point to. That is why
     the plan is one named good at a price fixed at the start, with an end date:
     an open-ended refundable balance would start to look like taking deposits,
     which only a licensed institution may do.
@@ -943,7 +1016,7 @@ class LayawayPlan(Base):
     cancelled_by = Column(String(128), nullable=True)
     cancel_reason = Column(String(255), nullable=True)
     # What the merchant says they handed back on cancelling. Recorded, never
-    # moved by Hossouko.
+    # moved by Fidelia.
     refunded_amount = Column(Integer, nullable=True)
 
     venue = relationship("Venue")
@@ -969,3 +1042,92 @@ class LayawayInstallment(Base):
     paid_at = Column(DateTime, nullable=False)
 
     plan = relationship("LayawayPlan", back_populates="installments")
+
+
+class PilotMerchant(Base):
+    """What the team records by hand about a pilot merchant, for the gate review.
+
+    The platform measures what happens after a merchant joins; it cannot know
+    how the shop did before. The baseline is the merchant's own estimate, asked
+    in the Phase 0 interview and recorded before their first Fidelia sale,
+    because a repeat-visit "lift" with no before-figure is a number nobody can
+    defend (docs/business/KPI.md § 12). One row per venue; a venue with a row
+    is in the pilot scorecard.
+
+    `owner_gender` is self-declared and optional ("undisclosed" when the owner
+    prefers not to say, NULL when not asked). It is reported in aggregate only
+    and never feeds any score (docs/business/CONCEPT.md § 8).
+
+    The day-45 commitment is the merchant's answer to the paid-plan offer made
+    before the free pilot ends. It is a signed intention, not a payment: the
+    pilot stays free, and billing starts only when it ends (app/api/billing.py).
+    """
+
+    __tablename__ = "pilot_merchants"
+    id = Column(Integer, primary_key=True, index=True)
+    venue_id = Column(Integer, ForeignKey("venues.id"), nullable=False, unique=True, index=True)
+    baseline_recorded_at = Column(DateTime, nullable=True)
+    baseline_tickets_per_day = Column(Integer, nullable=True)
+    baseline_average_basket = Column(Integer, nullable=True)  # XOF
+    baseline_mobile_money_pct = Column(Integer, nullable=True)  # 0-100
+    # Of this month's customers, how many came back within 30 days, per the
+    # merchant. Compared with the measured rate of identified customers.
+    baseline_repeat_pct = Column(Integer, nullable=True)  # 0-100
+    owner_gender = Column(String(16), nullable=True)  # woman | man | undisclosed
+    commitment = Column(String(16), nullable=True)  # committed | declined | undecided
+    commitment_plan = Column(String(16), nullable=True)
+    commitment_price = Column(Integer, nullable=True)  # XOF per month
+    commitment_at = Column(DateTime, nullable=True)
+    notes = Column(Text, nullable=True)
+    updated_by = Column(String(128), nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+    venue = relationship("Venue")
+
+
+
+class WalletChange(Base):
+    """A merchant's request to change where customers' payments are paid out (docs: plan section 6e).
+
+    pending_confirmation -> (an admin sends a WhatsApp code, the merchant types it) -> confirmed_waiting -> 24 h -> active
+    Side exits: frozen ("this wasn't me", waits for an admin), rejected (an admin), cancelled (the merchant), or activated at once by
+    an admin after a phone call (activation_mode "admin_call"). The old wallet keeps working until activation.
+    """
+
+    __tablename__ = "wallet_changes"
+    id = Column(Integer, primary_key=True, index=True)
+    venue_id = Column(Integer, ForeignKey("venues.id"), nullable=False, index=True)
+    provider = Column(String(16), nullable=False)
+    account = Column(String(32), nullable=False)
+    prev_provider = Column(String(16), nullable=True)
+    prev_account = Column(String(32), nullable=True)
+    status = Column(String(24), nullable=False, default="pending_confirmation", index=True)
+    requested_by = Column(String(128), nullable=False)
+    requested_at = Column(DateTime, nullable=False)
+    code_hash = Column(String(64), nullable=True)
+    code_expires_at = Column(DateTime, nullable=True)
+    code_attempts = Column(Integer, nullable=False, default=0)
+    code_sent_by = Column(String(128), nullable=True)
+    code_sent_at = Column(DateTime, nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    activates_at = Column(DateTime, nullable=True)
+    activated_at = Column(DateTime, nullable=True)
+    activated_by = Column(String(128), nullable=True)
+    activation_mode = Column(String(16), nullable=True)  # auto | first_wallet | admin_call
+    call_note = Column(Text, nullable=True)
+    frozen_at = Column(DateTime, nullable=True)
+    resolved_by = Column(String(128), nullable=True)
+    resolved_reason = Column(String(255), nullable=True)
+    venue = relationship("Venue")
+
+
+class WalletChangeEvent(Base):
+    """Append-only trail of a wallet change: who did what, when. Never holds codes, full numbers or secrets."""
+
+    __tablename__ = "wallet_change_events"
+    id = Column(Integer, primary_key=True, index=True)
+    change_id = Column(Integer, ForeignKey("wallet_changes.id"), nullable=False, index=True)
+    at = Column(DateTime, nullable=False)
+    actor = Column(String(128), nullable=False)
+    action = Column(String(32), nullable=False)
+    detail = Column(String(255), nullable=True)

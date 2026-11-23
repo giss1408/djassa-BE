@@ -1,10 +1,10 @@
-"""A shop's cashiers, managed by its owner from Hossouko Pro.
+"""A shop's cashiers, managed by its owner from Fidelia Pro.
 
     GET    /api/merchant/staff          the active cashiers
     POST   /api/merchant/staff          {phone, name?}  add one
     DELETE /api/merchant/staff/{id}     remove one
 
-A cashier signs in to Hossouko Pro with their own number and gets a "cashier"
+A cashier signs in to Fidelia Pro with their own number and gets a "cashier"
 session (`auth.session_role`): sales, payment requests, the pay QR and counter
 points, never Wave, payouts, deals, photos, location, statements or staff
 (`security.SHOP_STAFF`). A number works at one shop at a time and cannot work
@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
 from ..core.phone import mask_phone, phone_key
-from ..core.security import require_role
+from ..core.security import require_role, step_up
 from ..db import get_db
 from ..services.account_move import revoke_role_sessions
 from .auth import ensure_role, phone_or_422, utcnow
@@ -73,7 +73,7 @@ async def list_staff(db: AsyncSession = Depends(get_db), user=Depends(require_ro
     return [await _out(db, r) for r in rows]
 
 
-@router.post("/merchant/staff", response_model=StaffOut, status_code=201)
+@router.post("/merchant/staff", response_model=StaffOut, status_code=201, dependencies=[Depends(step_up)])
 async def add_staff(payload: StaffIn, db: AsyncSession = Depends(get_db), user=Depends(require_role("merchant"))):
     venue = await _my_venue(db, user, require_wallet=False)
     e164 = phone_or_422(payload.phone, payload.country_code)
@@ -91,7 +91,7 @@ async def add_staff(payload: StaffIn, db: AsyncSession = Depends(get_db), user=D
     if current is not None:
         if current.venue_id == venue.id:
             raise HTTPException(status_code=409, detail="Ce numero fait deja partie de votre equipe")
-        raise HTTPException(status_code=409, detail="Ce numero travaille deja dans un autre commerce Hossouko")
+        raise HTTPException(status_code=409, detail="Ce numero travaille deja dans un autre commerce Fidelia")
     active = (
         await db.execute(
             select(func.count(models.VenueStaff.id)).where(
@@ -111,11 +111,11 @@ async def add_staff(payload: StaffIn, db: AsyncSession = Depends(get_db), user=D
     db.add(row)
     await db.commit()
     await db.refresh(row)
-    await _notify(e164, f"Hossouko Pro : {venue.name} vous a ajoute a son equipe. Installez Hossouko Pro et connectez-vous avec ce numero.")
+    await _notify(e164, f"Fidelia Pro : {venue.name} vous a ajoute a son equipe. Installez Fidelia Pro et connectez-vous avec ce numero.")
     return await _out(db, row)
 
 
-@router.delete("/merchant/staff/{staff_id}", status_code=204)
+@router.delete("/merchant/staff/{staff_id}", status_code=204, dependencies=[Depends(step_up)])
 async def remove_staff(staff_id: int, db: AsyncSession = Depends(get_db), user=Depends(require_role("merchant"))):
     venue = await _my_venue(db, user, require_wallet=False)
     row = await db.get(models.VenueStaff, staff_id)

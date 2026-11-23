@@ -4,7 +4,7 @@ The artifact shown to a microfinance institution. What these assert is the
 difference between an attestation and a spreadsheet with a logo: the numbers
 reconcile with the event stream by construction, an edited figure fails
 verification, and every issue is attributable
-(docs/optimization_claude_hossouko.md, optimization C).
+(docs/optimization_claude_fidelia.md, optimization C).
 """
 
 from datetime import datetime
@@ -50,7 +50,7 @@ async def _demo_venue_id() -> int:
 
 
 async def _on_network_plan(venue_id: int, ac, admin):
-    """The statement is a paid feature; only `network` includes it."""
+    """The statement is a paid feature: `network` includes it (and the free `pilot`)."""
     r = await ac.put(
         f"/api/admin/venues/{venue_id}/subscription",
         json={"plan": "network", "amount": 25000, "status": "active"},
@@ -140,7 +140,7 @@ async def test_the_statement_names_no_customer(client):
 
     r = await client.get("/api/merchant/statement", params=PERIOD, headers=merchant)
     assert r.status_code == 200
-    assert "client" not in r.text.replace("hossouko", ""), "no data subject is named"
+    assert "client" not in r.text.replace("fidelia", ""), "no data subject is named"
     payload = r.json()["payload"]
     assert payload["customers"]["identified"] == 1
     assert payload["customers"]["top_customer_share"] == 1.0
@@ -241,7 +241,7 @@ async def test_a_too_short_period_is_refused(client):
 
 @pytest.mark.asyncio
 async def test_an_admin_can_issue_for_a_venue_on_any_plan_and_it_is_audited(client):
-    """The pilot reality: a partner conversation happens with Hossouko in the room."""
+    """The pilot reality: a partner conversation happens with Fidelia in the room."""
     merchant = await _auth(client, "demo", "demo123")
     customer = await _auth(client, "client", "client123")
     admin = await _auth(client, "admin", "admin123")
@@ -276,7 +276,7 @@ async def test_the_signature_key_id_is_not_the_key(client):
 
     document = (await client.get("/api/merchant/statement", params=PERIOD, headers=merchant)).json()
     key_id = document["signature"]["key_id"]
-    secret = os.environ.get("HOSSOUKO_STATEMENT_SECRET") or os.environ["HOSSOUKO_SECRET_KEY"]
+    secret = os.environ.get("FIDELIA_STATEMENT_SECRET") or os.environ["FIDELIA_SECRET_KEY"]
     assert secret not in key_id
     assert document["signature"]["algorithm"] == "HMAC-SHA256"
     assert len(key_id) == 16
@@ -289,8 +289,8 @@ async def test_an_unsigned_statement_is_never_issued(monkeypatch, client):
     admin = await _auth(client, "admin", "admin123")
     await _on_network_plan(await _demo_venue_id(), client, admin)
 
-    monkeypatch.delenv("HOSSOUKO_STATEMENT_SECRET", raising=False)
-    monkeypatch.delenv("HOSSOUKO_SECRET_KEY", raising=False)
+    monkeypatch.delenv("FIDELIA_STATEMENT_SECRET", raising=False)
+    monkeypatch.delenv("FIDELIA_SECRET_KEY", raising=False)
     r = await client.get("/api/merchant/statement", params=PERIOD, headers=merchant)
     assert r.status_code == 503
     assert "non emise" in r.json()["detail"]
@@ -350,3 +350,54 @@ async def test_the_bound_is_not_hit_by_a_realistic_pilot_venue(client):
             db, venue.id, datetime(2026, 1, 1), datetime(2026, 12, 31), limit=0
         )
     assert events == [], "an empty stream is not a limit breach"
+
+
+async def _on_pilot_plan(venue_id: int, ac, admin):
+    r = await ac.put(
+        f"/api/admin/venues/{venue_id}/subscription",
+        json={"plan": "pilot", "amount": 0, "status": "trialing"},
+        headers=admin,
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+@pytest.mark.asyncio
+async def test_a_pilot_merchant_can_issue_a_statement_for_free(client):
+    """The Fin'ELLE pilot: the merchant shares the signed statement with the MFI."""
+    admin = await _auth(client, "admin", "admin123")
+    merchant = await _auth(client, "demo", "demo123")
+    sub = await _on_pilot_plan(await _demo_venue_id(), client, admin)
+    assert sub["plan"] == "pilot" and "revenue_statement" in sub["features"]
+
+    r = await client.get("/api/merchant/statement", params=PERIOD, headers=merchant)
+    assert r.status_code == 200, r.text
+    statement = r.json()
+    verified = await client.post(
+        "/api/statements/verify",
+        json={"payload": statement["payload"], "signature": statement["signature"]["value"]},
+        headers=merchant,
+    )
+    assert verified.status_code == 200 and verified.json()["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_pilot_plan_is_never_billed(client):
+    """A price on the pilot would raise an invoice and count as revenue."""
+    admin = await _auth(client, "admin", "admin123")
+    venue_id = await _demo_venue_id()
+    priced = await client.put(
+        f"/api/admin/venues/{venue_id}/subscription",
+        json={"plan": "pilot", "amount": 5000, "status": "active"},
+        headers=admin,
+    )
+    assert priced.status_code == 422
+
+    await _on_pilot_plan(venue_id, client, admin)
+    async with AsyncSessionLocal() as db:
+        invoices = (
+            await db.execute(select(models.BillingEvent).where(models.BillingEvent.kind == "invoice_due"))
+        ).scalars().all()
+    assert invoices == []
+    revenue = (await client.get("/api/admin/revenue", headers=admin)).json()
+    assert revenue["mrr"] == 0

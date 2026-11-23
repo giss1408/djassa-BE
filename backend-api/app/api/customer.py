@@ -13,6 +13,7 @@ from ..core.security import get_optional_user, require_role
 from ..rate_limiter import limiter, public_read_limit
 from ..db import get_db
 from ..schemas.customer import (
+    AdminPharmacyOut,
     CategoryOut,
     DealOut,
     DutyIn,
@@ -34,7 +35,7 @@ from ..schemas.customer import (
     VenueDetailOut,
     VenueOut,
 )
-from ..services import loyalty_consent, sale_events
+from ..services import loyalty_consent, sale_events, wallet_change
 from ..services.mobile_money import ProviderUnavailable, provider_for
 
 router = APIRouter()
@@ -62,7 +63,7 @@ def new_pay_code() -> str:
 
 def qr_payload(pay_code: str) -> str:
     """The exact text encoded in a venue's payment QR code."""
-    return f"hossouko://pay/{pay_code}"
+    return f"fidelia://pay/{pay_code}"
 
 
 def _mask(account: str) -> str:
@@ -71,7 +72,7 @@ def _mask(account: str) -> str:
 
 def _check_payable(venue: models.Venue) -> None:
     if not (venue.payout_provider and venue.payout_account):
-        raise HTTPException(status_code=422, detail="Ce commercant n'accepte pas encore le paiement Hossouko")
+        raise HTTPException(status_code=422, detail="Ce commercant n'accepte pas encore le paiement Fidelia")
 
 
 async def _open_request(db: AsyncSession, request: models.PaymentRequest) -> models.PaymentRequest:
@@ -199,6 +200,7 @@ def deal_out(d: models.Deal) -> DealOut:
         ends_at=d.ends_at,
         is_featured=d.is_featured,
         is_sample=d.venue.is_sample,
+        alert_status=d.notify_status,
     )
 
 
@@ -316,6 +318,43 @@ async def add_duty(
     return duty
 
 
+@router.get("/admin/pharmacies", response_model=list[AdminPharmacyOut])
+async def list_pharmacies_for_duty(
+    commune: str | None = Query(None, max_length=64),
+    db: AsyncSession = Depends(get_db),
+    user=Depends(require_role("admin")),
+):
+    """Every pharmacy, with its current and coming duties, so the admin can
+    enter the weekly rotation and see what is already set."""
+    stmt = select(models.Venue).where(models.Venue.category == "pharmacy")
+    if commune:
+        stmt = stmt.where(func.lower(models.Venue.commune) == commune.lower())
+    venues = (await db.execute(stmt.order_by(models.Venue.commune, models.Venue.name))).scalars().all()
+    duties = (await db.execute(
+        select(models.PharmacyDuty)
+        .where(models.PharmacyDuty.venue_id.in_([v.id for v in venues]), models.PharmacyDuty.ends_at > utcnow())
+        .order_by(models.PharmacyDuty.starts_at)
+    )).scalars().all() if venues else []
+    by_venue: dict[int, list] = {}
+    for duty in duties:
+        by_venue.setdefault(duty.venue_id, []).append(duty)
+    return [
+        AdminPharmacyOut(id=v.id, name=v.name, commune=v.commune, address=v.address,
+                         duties=[DutyOut.model_validate(d) for d in by_venue.get(v.id, [])])
+        for v in venues
+    ]
+
+
+@router.delete("/admin/duties/{duty_id}", status_code=204)
+async def delete_duty(duty_id: int, db: AsyncSession = Depends(get_db), user=Depends(require_role("admin"))):
+    """Removes a period entered by mistake."""
+    duty = await db.get(models.PharmacyDuty, duty_id)
+    if duty is None:
+        raise HTTPException(status_code=404, detail="duty not found")
+    await db.delete(duty)
+    await db.commit()
+
+
 # --- Payment ----------------------------------------------------------------
 
 
@@ -430,6 +469,7 @@ async def pay_venue(payload: PaymentIn, db: AsyncSession = Depends(get_db), user
     # Re-checked here, not trusted from step 1: the code may have been
     # rotated, paid or expired between the scan and the confirmation.
     venue, request = await resolve_code(db, payload.pay_code)
+    await wallet_change.apply_due(db, venue)  # a confirmed wallet change whose 24 h are over takes effect now
     if request is not None:
         if payload.amount is not None and payload.amount != request.amount:
             raise HTTPException(status_code=409, detail="Le montant ne correspond pas a la demande du commercant")
@@ -439,6 +479,7 @@ async def pay_venue(payload: PaymentIn, db: AsyncSession = Depends(get_db), user
             raise HTTPException(status_code=422, detail="Montant requis")
         amount = payload.amount
 
+    await wallet_change.enforce_cap(db, venue, amount)  # first week of a newly activated wallet: 50,000 XOF in total
     # Chosen before anything is written: a venue that cannot take this wallet
     # is refused without leaving a pending payment or a claimed QR behind.
     try:
@@ -599,7 +640,7 @@ def _consent_out(row: models.LoyaltyConsent | None) -> LoyaltyConsentOut:
 
 @router.get("/customer/loyalty-consent", response_model=LoyaltyConsentOut)
 async def my_loyalty_consent(db: AsyncSession = Depends(get_db), user=Depends(require_role("customer"))):
-    """Whether Hossouko may tie this customer's payments to their number."""
+    """Whether Fidelia may tie this customer's payments to their number."""
     return _consent_out(await loyalty_consent.current(db, user["username"]))
 
 

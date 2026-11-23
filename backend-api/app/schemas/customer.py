@@ -58,6 +58,40 @@ class DealOut(BaseModel):
     ends_at: datetime
     is_featured: bool
     is_sample: bool
+    # The push alert for this deal (app/services/push.py): sent,
+    # skipped_recent, skipped_future, skipped_sample, failed; null until tried.
+    alert_status: str | None = None
+
+
+class DealUseIn(BaseModel):
+    """The merchant says a customer came with this deal."""
+
+    # Generated on the phone for this tap; a retry sends the same one.
+    idempotency_key: str = Field(min_length=8, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
+    new_customer: bool
+
+
+class DealUseOut(BaseModel):
+    id: int
+    deal_id: int
+    new_customer: bool
+    created_at: datetime
+
+
+class DealUseCount(BaseModel):
+    deal_id: int
+    title: str
+    uses: int
+    new_customers: int
+
+
+class DealUsesSummaryOut(BaseModel):
+    """What the app's offers brought to the counter, over the last `days`."""
+
+    days: int
+    uses: int
+    new_customers: int
+    by_deal: list[DealUseCount]
 
 
 class DealIn(BaseModel):
@@ -136,6 +170,16 @@ class DutyOut(DutyIn):
     model_config = ConfigDict(from_attributes=True)
     id: int
     venue_id: int
+
+
+class AdminPharmacyOut(BaseModel):
+    """A pharmacy with its duties that have not ended yet, for the admin app."""
+
+    id: int
+    name: str
+    commune: str
+    address: str | None = None
+    duties: list[DutyOut]
 
 
 class PayTargetOut(BaseModel):
@@ -289,9 +333,9 @@ class DayTotal(BaseModel):
 
 
 class MerchantStatsOut(BaseModel):
-    """What Hossouko brought in, in words a merchant uses.
+    """What Fidelia brought in, in words a merchant uses.
 
-    Revenue, not profit: Hossouko does not know the merchant's costs (stock,
+    Revenue, not profit: Fidelia does not know the merchant's costs (stock,
     rent, staff), so it never claims a profit figure it cannot compute.
     """
 
@@ -314,7 +358,7 @@ class MerchantStatsOut(BaseModel):
     # --- The merged stream (app/services/revenue.py) --------------------------
     #
     # `revenue` above stays what it always was: money that actually arrived
-    # through Hossouko, so no existing client reads a different number than
+    # through Fidelia, so no existing client reads a different number than
     # before. The fields below add the cash the merchant recorded themselves,
     # labelled as such -- an aggregator confirmation and a typed figure are
     # never summed into one unqualified total.
@@ -351,7 +395,7 @@ class SaleIn(BaseModel):
     # are anonymous. When present, the customer earns this venue's points on
     # the sale, keyed on the normalised number (app/core/phone.py).
     customer_phone: str | None = Field(default=None, max_length=32)
-    # The merchant asked and the customer agreed that Hossouko keeps their
+    # The merchant asked and the customer agreed that Fidelia keeps their
     # number for points. Needed the first time a number is used; a number
     # that already has consent (app or another counter) does not need it.
     customer_consent: bool = False
