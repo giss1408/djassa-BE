@@ -74,6 +74,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # The shared platform kit (regisse_kit: SSO verification) is not on PyPI: tests/test_sso.py and test_wallet_change.py import it,
+      # and without it pytest stops at collection (exit code 2, every run on main since the SSO work).
+      - name: Platform kit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/regisse-platform
+          path: platform
+          token: ${{ secrets.PLATFORM_READ_TOKEN || github.token }}
+      - name: Install the platform kit
+        working-directory: backend-api
+        run: pip install -c requirements.lock "../platform/kit[sso]"
+
       - name: Run migrations on Postgres
         working-directory: backend-api
         env:
@@ -108,3 +120,36 @@ jobs:
           name: sbom-${{ github.sha }}
           path: ./sbom
           if-no-files-found: ignore
+
+  # On main only, after the tests: the platform image that platform/infra/scripts/deploy.sh pulls
+  # (ghcr.io/<owner>/fidelia-backend:<commit>). Dockerfile.platform = the Render Dockerfile plus the shared kit (SSO).
+  platform-image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build-and-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/giss1408/fidelia-backend:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fidelia
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/regisse-platform
+          path: platform
+          token: ${{ secrets.PLATFORM_READ_TOKEN || github.token }}
+      - name: Build
+        run: |
+          docker build -t "$IMAGE" -f fidelia/backend-api/Dockerfile.platform --build-context kit=platform/kit \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" fidelia/backend-api
+      - name: No settings file or key inside
+        run: platform/infra/scripts/check-image.sh "$IMAGE"
+      - name: Publish
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"

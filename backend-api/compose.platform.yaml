@@ -8,7 +8,8 @@ x-common: &common
     dockerfile: Dockerfile.platform
     additional_contexts:
       kit: ../../../platform/kit
-  image: fidelia-backend:local
+  image: ${FIDELIA_IMAGE:-fidelia-backend:local}   # platform/infra/scripts/deploy.sh sets the published image of one commit
+  init: true  # tini as PID 1 reaps orphans (a timed-out health check left 188 zombies in scolaris on 2026-12-07)
   env_file: .env.platform
   restart: unless-stopped
   networks: [infra_net]
@@ -24,7 +25,10 @@ services:
     <<: *common
     volumes: [media:/app/media, web_tmp:/tmp]
     container_name: fidelia-web              # the upstream infra/conf.d/fidelia.caddy proxies to, and the host the auth service calls its hook on
-    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '*' --no-access-log"]
+    # RUN_MIGRATIONS=0 only for a rollback (deploy.sh --previous): an older image cannot migrate a newer database
+    environment:
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-1}
+    command: ["sh", "-c", "[ \"$${RUN_MIGRATIONS:-1}\" = 0 ] || alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '*' --no-access-log"]
     mem_limit: 768m
     cpus: 1.0
     healthcheck:
@@ -38,6 +42,7 @@ services:
     <<: *common
     volumes: [media:/app/media, worker_tmp:/tmp]
     container_name: fidelia-worker
+    hostname: fidelia-worker                 # the Celery node name celery@fidelia-worker, which the health check pings
     # -B: the beat schedule (auth erase outbox every 10 minutes). The schedule file goes to /tmp: the app dir is not writable.
     # --concurrency 1: one video conversion at a time (ffmpeg), as the code expects (app/celery_tasks.py).
     command: ["celery", "-A", "app.celery_app", "worker", "-B", "-s", "/tmp/celerybeat-schedule", "-l", "info", "--concurrency", "1"]
@@ -46,7 +51,9 @@ services:
     depends_on:
       web: {condition: service_healthy}   # web applies the migrations first
     healthcheck:
-      test: ["CMD-SHELL", "celery -A app.celery_app inspect ping -d celery@$$HOSTNAME -t 5 | grep -q pong"]
+      # exec form (no shell to orphan the check on timeout). -d names the node (celery@<hostname>, fixed below) so the ping returns at the
+      # first reply (2.5 s) instead of waiting out -t (8 s); no reply exits non-zero (69)
+      test: ["CMD", "celery", "-A", "app.celery_app", "inspect", "ping", "-d", "celery@fidelia-worker", "-t", "5"]
       interval: 30s
       timeout: 10s
       retries: 5
